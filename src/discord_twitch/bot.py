@@ -782,15 +782,15 @@ def _stream_event_key(payload) -> tuple[str, str] | None:
     return s_id, stream_id
 
 
-def _deferred_online_ids(queued) -> set[tuple[str, str]]:
-    """Stream ids whose stream.online is still waiting to be replayed."""
-    found: set[tuple[str, str]] = set()
+def _deferred_online_order(queued) -> list[tuple[str, str]]:
+    """Stream ids whose stream.online is still waiting, in arrival order."""
+    found: list[tuple[str, str]] = []
     for kind, payload in queued:
         if kind != "online":
             continue
         key = _stream_event_key(payload)
         if key:
-            found.add(key)
+            found.append(key)
     return found
 
 
@@ -826,9 +826,13 @@ class HybridBot(twitchio.Client):
         # Online events held across restore. A live offline during the
         # subscribe gap is newer than these and must win.
         self._startup_deferred_online_ids: set[tuple[str, str]] = set()
+        self._startup_deferred_online_order: list[tuple[str, str]] = []
         # Deferred onlines a live offline already invalidated. Queued offlines
         # do not go here: a later queued online is the newer event.
         self._startup_blocked_onlines: set[tuple[str, str]] = set()
+        # Stream ids announced by a live event after the hold, before replay.
+        # Those are newer than anything still in the deferred queue.
+        self._startup_live_online_ids: set[tuple[str, str]] = set()
         super().__init__(
             client_id=TWITCH_CLIENT_ID,
             client_secret=TWITCH_CLIENT_SECRET,
@@ -901,8 +905,11 @@ class HybridBot(twitchio.Client):
                             key[0],
                             key[1],
                         )
+                        await self._drop_alert_replaced_by_ended_online(
+                            key[0], key[1]
+                        )
                         continue
-                    await self.event_stream_online(payload)
+                    await self.event_stream_online(payload, from_replay=True)
                 elif kind == "offline":
                     # from_replay: this offline is not newer than an online
                     # that is still waiting later in the queue.
@@ -940,7 +947,8 @@ class HybridBot(twitchio.Client):
             # Remember which onlines are still queued so an offline that
             # arrives during subscribe can invalidate them. They are not in
             # memory yet, so had_alert alone would miss that offline.
-            self._startup_deferred_online_ids = _deferred_online_ids(queued)
+            self._startup_deferred_online_order = _deferred_online_order(queued)
+            self._startup_deferred_online_ids = set(self._startup_deferred_online_order)
             self._record_startup_offlines = True
             # Verification GETs are blocked on this event. Restore has the
             # streamer list now, so they can be answered before replay.
@@ -960,7 +968,9 @@ class HybridBot(twitchio.Client):
                 self._record_startup_offlines = False
                 self._startup_offline_ids.clear()
                 self._startup_deferred_online_ids.clear()
+                self._startup_deferred_online_order.clear()
                 self._startup_blocked_onlines.clear()
+                self._startup_live_online_ids.clear()
         await self.run_youtube_backfill()
         self._youtube_maint_task = asyncio.create_task(self.maintain_youtube_subs())
         if not autosave_state_task.is_running():
@@ -1748,17 +1758,41 @@ class HybridBot(twitchio.Client):
         self._twitch_sub_failed.add(s_id)
         return False
 
+    async def _run_twitch_subscribe_sweep(self, subscribe, user_ids=None) -> None:
+        """Subscribe, then ask Helix who is live. Offlines in that gap stay down.
+
+        Startup already does this around EventSub setup. A roster change and a
+        failed-subscription retry do the same subscribe-then-sweep, and a
+        stream.offline during those calls was announced again while Helix
+        still listed it.
+        """
+        own_guard = not self._record_startup_offlines
+        if own_guard:
+            self._record_startup_offlines = True
+        try:
+            await subscribe()
+            await self.announce_current_twitch_streams(user_ids)
+        finally:
+            if own_guard:
+                self._record_startup_offlines = False
+                self._startup_offline_ids.clear()
+                self._startup_blocked_onlines.clear()
+                self._startup_live_online_ids.clear()
+                self._startup_deferred_online_order.clear()
+
     async def _retry_failed_twitch_subs(self) -> None:
         recovered = []
-        for s_id in list(self._twitch_sub_failed):
-            if s_id not in TWITCH_STREAMERS:
-                self._twitch_sub_failed.discard(s_id)
-                continue
-            if await self._subscribe_twitch(s_id, TWITCH_STREAMERS[s_id]):
-                # stream.online already fired while we were unsubscribed.
-                recovered.append(s_id)
-        if recovered:
-            await self.announce_current_twitch_streams(recovered)
+
+        async def subscribe() -> None:
+            for s_id in list(self._twitch_sub_failed):
+                if s_id not in TWITCH_STREAMERS:
+                    self._twitch_sub_failed.discard(s_id)
+                    continue
+                if await self._subscribe_twitch(s_id, TWITCH_STREAMERS[s_id]):
+                    # stream.online already fired while we were unsubscribed.
+                    recovered.append(s_id)
+
+        await self._run_twitch_subscribe_sweep(subscribe, recovered)
 
     async def _drop_our_eventsubs(self, *, only_untracked: bool) -> None:
         """Delete EventSub subscriptions that call this process's public URL.
@@ -1811,6 +1845,12 @@ class HybridBot(twitchio.Client):
             # A delayed offline for the previous broadcast must not retire the
             # broadcast that replaced it.
             if current and stream_id and current != stream_id:
+                # Memory can still hold the previous broadcast while a newer
+                # stream.online sits in the startup queue. A live offline for
+                # that queued id is not stale: the broadcast ended before
+                # replay. Dropping it here used to let replay post it.
+                if not from_replay:
+                    self._remember_deferred_offline(s_id, stream_id)
                 logger.info(
                     f"   ℹ️ Ignoring offline for {s_login} stream {stream_id}; current is {current}"
                 )
@@ -1833,10 +1873,86 @@ class HybridBot(twitchio.Client):
                     # A queued offline is not newer than an online later in
                     # the same queue. A live offline during subscribe is.
                     if not from_replay:
+                        # Also retire earlier held onlines. They ended when
+                        # this broadcast started, and this broadcast just ended.
+                        self._remember_deferred_offline(s_id, stream_id)
                         self._startup_blocked_onlines.add((s_id, stream_id))
                 await sync_state_to_dynamodb()
 
-    async def event_stream_online(self, payload: twitchio.StreamOnline) -> None:
+    def _remember_deferred_offline(self, s_id: str, stream_id: str) -> None:
+        """A live offline ends that held online and every held online before it.
+
+        Arrival order is the order replay will use. A later held online is a
+        newer broadcast, so it stays eligible. An earlier one already ended
+        when this broadcast started.
+        """
+        if not stream_id or not self._record_startup_offlines:
+            return
+        key = (s_id, stream_id)
+        if key not in self._startup_deferred_online_ids:
+            return
+        try:
+            last = self._startup_deferred_online_order.index(key)
+        except ValueError:
+            last = None
+        if last is None:
+            self._startup_offline_ids.add(key)
+            self._startup_blocked_onlines.add(key)
+            return
+        for queued in self._startup_deferred_online_order[: last + 1]:
+            if queued[0] != s_id:
+                continue
+            self._startup_offline_ids.add(queued)
+            self._startup_blocked_onlines.add(queued)
+
+    def _note_live_online(self, s_id: str, stream_id: str) -> None:
+        """A live online during subscribe is newer than every held online."""
+        if not self._record_startup_offlines:
+            return
+        live_id = str(stream_id or "")
+        if not live_id:
+            return
+        self._startup_live_online_ids.add((s_id, live_id))
+        for key in self._startup_deferred_online_ids:
+            if key[0] == s_id and key[1] != live_id:
+                self._startup_blocked_onlines.add(key)
+                self._startup_offline_ids.add(key)
+
+    async def _drop_alert_replaced_by_ended_online(
+        self, s_id: str, skipped_stream_id: str
+    ) -> None:
+        """Retire an alert the skipped online would have replaced.
+
+        The skipped broadcast ended during subscribe. A restored alert for
+        the previous broadcast would otherwise stay LIVE, because replay is
+        what used to mark it ended. An alert posted by a newer live online
+        stays up.
+        """
+        async with _twitch_lock(s_id):
+            active = str(twitch_active_stream_ids.get(s_id, "") or "")
+            if (s_id, active) in self._startup_live_online_ids:
+                return
+            if (
+                active
+                and (s_id, active) in self._startup_deferred_online_ids
+                and (s_id, active) not in self._startup_blocked_onlines
+            ):
+                return
+            if s_id not in twitch_active_messages and not active:
+                return
+            logger.info(
+                "   ℹ️ Retiring %s alert for %s; deferred stream %s ended during startup",
+                s_id,
+                active or "?",
+                skipped_stream_id,
+            )
+            login = TWITCH_STREAMERS.get(s_id, s_id)
+            if await self.force_stream_offline(s_id, login):
+                await sync_state_to_dynamodb()
+
+    async def event_stream_online(
+        self, payload: twitchio.StreamOnline, *, from_replay: bool = False
+    ) -> None:
         s_id = str(payload.broadcaster.id)
         s_login = payload.broadcaster.name or TWITCH_STREAMERS.get(s_id, s_id)
         # Premieres, reruns, playlists, and watch parties are not a live broadcast.
@@ -1845,6 +1961,8 @@ class HybridBot(twitchio.Client):
             return
         if await self._defer_startup("online", payload):
             return
+        if not from_replay:
+            self._note_live_online(s_id, str(getattr(payload, "id", "") or ""))
         await self._handle_twitch_online(s_id, s_login, payload.id)
 
     async def announce_current_twitch_streams(self, user_ids=None):
@@ -1870,6 +1988,15 @@ class HybridBot(twitchio.Client):
                     if s_id not in TWITCH_STREAMERS:
                         continue
                     if s_id in twitch_active_messages:
+                        if stream.id and (s_id, str(stream.id)) in self._startup_offline_ids:
+                            # Helix still lists a broadcast that ended during
+                            # this subscribe. Do not point the live alert at it.
+                            logger.info(
+                                "   ℹ️ Not adopting %s stream %s; it went offline during subscribe",
+                                s_id,
+                                stream.id,
+                            )
+                            continue
                         if stream.id:
                             async with _twitch_lock(s_id):
                                 if self._set_twitch_stream_id(s_id, stream.id):
@@ -1877,7 +2004,7 @@ class HybridBot(twitchio.Client):
                         continue
                     if (s_id, str(stream.id)) in self._startup_offline_ids:
                         logger.info(
-                            "   ℹ️ Skipping %s stream %s; it went offline during startup",
+                            "   ℹ️ Skipping %s stream %s; it went offline during subscribe",
                             s_id,
                             stream.id,
                         )
@@ -2145,15 +2272,17 @@ class HybridBot(twitchio.Client):
                 # Drop subscriptions for the removed broadcasters, then resubscribe
                 # to whoever is still tracked. Other apps on this client id are kept.
                 logger.info("   Dropping removed Twitch EventSubs and resubscribing...")
-                await self.setup_twitch_subs()
                 # Subscriptions for the channels we still track are left in place.
                 # Sweep them in case one went live while subscribe calls were running.
-                await self.announce_current_twitch_streams()
+                # The guard keeps a stream that ended during those calls down.
+                await self._run_twitch_subscribe_sweep(self.setup_twitch_subs)
             else:
-                for s_id in added_tw:
-                    await self._subscribe_twitch(s_id, new_tw[s_id])
+                async def subscribe_added() -> None:
+                    for s_id in added_tw:
+                        await self._subscribe_twitch(s_id, new_tw[s_id])
+
                 # stream.online does not fire for a broadcast that is already live.
-                await self.announce_current_twitch_streams(added_tw)
+                await self._run_twitch_subscribe_sweep(subscribe_added, added_tw)
 
         # --- YOUTUBE RECONCILIATION ---
         if added_yt or removed_yt:
