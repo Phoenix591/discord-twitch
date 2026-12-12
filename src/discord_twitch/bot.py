@@ -794,6 +794,26 @@ def _deferred_online_order(queued) -> list[tuple[str, str]]:
     return found
 
 
+def _broadcast_is_newer(stream_id: str, than: str) -> bool | None:
+    """True when stream_id is a later Twitch broadcast than `than`.
+
+    Stream ids are decimal and increase. None means one of them is not, and
+    the caller keeps arrival order instead of guessing.
+    """
+
+    def rank(value: str) -> int | None:
+        text = str(value or "")
+        if not text.isdigit():
+            return None
+        return int(text)
+
+    left = rank(stream_id)
+    right = rank(than)
+    if left is None or right is None:
+        return None
+    return left > right
+
+
 # Main Hybrid Bot Class
 class HybridBot(twitchio.Client):
     def __init__(self) -> None:
@@ -831,7 +851,7 @@ class HybridBot(twitchio.Client):
         # do not go here: a later queued online is the newer event.
         self._startup_blocked_onlines: set[tuple[str, str]] = set()
         # Stream ids announced by a live event after the hold, before replay.
-        # Those are newer than anything still in the deferred queue.
+        # A greater numeric id is a later broadcast than the deferred queue.
         self._startup_live_online_ids: set[tuple[str, str]] = set()
         super().__init__(
             client_id=TWITCH_CLIENT_ID,
@@ -1882,8 +1902,9 @@ class HybridBot(twitchio.Client):
     def _remember_deferred_offline(self, s_id: str, stream_id: str) -> None:
         """A live offline ends that held online and every held online before it.
 
-        Arrival order is the order replay will use. A later held online is a
-        newer broadcast, so it stays eligible. An earlier one already ended
+        A greater numeric stream id is a later broadcast, even when it was
+        queued first. Ids that are not decimal fall back to arrival order: a
+        later held online stays eligible, and an earlier one already ended
         when this broadcast started.
         """
         if not stream_id or not self._record_startup_offlines:
@@ -1899,24 +1920,53 @@ class HybridBot(twitchio.Client):
             self._startup_offline_ids.add(key)
             self._startup_blocked_onlines.add(key)
             return
-        for queued in self._startup_deferred_online_order[: last + 1]:
+        for index, queued in enumerate(self._startup_deferred_online_order):
             if queued[0] != s_id:
+                continue
+            newer = _broadcast_is_newer(queued[1], stream_id)
+            if newer is True:
+                continue
+            if newer is None and index > last:
                 continue
             self._startup_offline_ids.add(queued)
             self._startup_blocked_onlines.add(queued)
 
-    def _note_live_online(self, s_id: str, stream_id: str) -> None:
-        """A live online during subscribe is newer than every held online."""
+    def _note_live_online(self, s_id: str, stream_id: str) -> bool:
+        """Remember a live online that arrived during subscribe.
+
+        True means this id is older than a held broadcast and must not be
+        announced. A greater numeric stream id is the later broadcast. Ids
+        that are not decimal keep arrival order, where the live event wins.
+        """
         if not self._record_startup_offlines:
-            return
+            return False
         live_id = str(stream_id or "")
         if not live_id:
-            return
-        self._startup_live_online_ids.add((s_id, live_id))
+            return False
+        held_is_newer = False
+        same = None
         for key in self._startup_deferred_online_ids:
-            if key[0] == s_id and key[1] != live_id:
-                self._startup_blocked_onlines.add(key)
-                self._startup_offline_ids.add(key)
+            if key[0] != s_id:
+                continue
+            if key[1] == live_id:
+                same = key
+                continue
+            if _broadcast_is_newer(key[1], live_id) is True:
+                held_is_newer = True
+                continue
+            self._startup_blocked_onlines.add(key)
+            self._startup_offline_ids.add(key)
+        if held_is_newer:
+            # This live event is an earlier broadcast. Block a queued copy
+            # of it too, or replay would retire the newer one. The sweep
+            # must not point the alert at this older id afterwards.
+            self._startup_offline_ids.add((s_id, live_id))
+            if same is not None:
+                self._startup_blocked_onlines.add(same)
+                self._startup_offline_ids.add(same)
+            return True
+        self._startup_live_online_ids.add((s_id, live_id))
+        return False
 
     async def _drop_alert_replaced_by_ended_online(
         self, s_id: str, skipped_stream_id: str
@@ -1937,6 +1987,11 @@ class HybridBot(twitchio.Client):
                 and (s_id, active) in self._startup_deferred_online_ids
                 and (s_id, active) not in self._startup_blocked_onlines
             ):
+                return
+            if _broadcast_is_newer(active, skipped_stream_id) is True:
+                # Restored state can already be a later broadcast than the
+                # held online we are skipping. Ending the older one must
+                # not take the live alert down.
                 return
             if s_id not in twitch_active_messages and not active:
                 return
@@ -1961,8 +2016,15 @@ class HybridBot(twitchio.Client):
             return
         if await self._defer_startup("online", payload):
             return
-        if not from_replay:
-            self._note_live_online(s_id, str(getattr(payload, "id", "") or ""))
+        if not from_replay and self._note_live_online(
+            s_id, str(getattr(payload, "id", "") or "")
+        ):
+            logger.info(
+                "   ℹ️ Ignoring online for %s stream %s; a newer broadcast is still held",
+                s_login,
+                getattr(payload, "id", ""),
+            )
+            return
         await self._handle_twitch_online(s_id, s_login, payload.id)
 
     async def announce_current_twitch_streams(self, user_ids=None):
@@ -1997,6 +2059,20 @@ class HybridBot(twitchio.Client):
                                 stream.id,
                             )
                             continue
+                        current_id = str(twitch_active_stream_ids.get(s_id, "") or "")
+                        if (
+                            stream.id
+                            and _broadcast_is_newer(current_id, str(stream.id)) is True
+                        ):
+                            # Helix can still list the previous broadcast for
+                            # a few seconds. Do not rewind the id we already have.
+                            logger.info(
+                                "   ℹ️ Not adopting %s stream %s; current is %s",
+                                s_id,
+                                stream.id,
+                                current_id,
+                            )
+                            continue
                         if stream.id:
                             async with _twitch_lock(s_id):
                                 if self._set_twitch_stream_id(s_id, stream.id):
@@ -2029,6 +2105,16 @@ class HybridBot(twitchio.Client):
             # If the stream IDs match perfectly, it's a true duplicate event
             if old_stream_id and stream_id and old_stream_id == stream_id:
                 logger.info(f"   ℹ️ Ignoring duplicate online event for {s_login}")
+                return
+            if _broadcast_is_newer(str(old_stream_id or ""), str(stream_id or "")) is True:
+                # A delayed stream.online for the previous broadcast must not
+                # retire the one that replaced it. Non-decimal ids skip this.
+                logger.info(
+                    "   ℹ️ Ignoring online for %s stream %s; current is %s",
+                    s_login,
+                    stream_id,
+                    old_stream_id,
+                )
                 return
             if twitch_active_messages.get(s_id) == 0 and not old_stream_id:
                 # The lock makes this unreachable unless a previous attempt was
@@ -2142,6 +2228,22 @@ class HybridBot(twitchio.Client):
                 # what a later offline event is compared against.
                 current_stream_id = getattr(streams[0], "id", None)
                 previous_stream_id = twitch_active_stream_ids.get(s_id, "")
+                if (
+                    current_stream_id
+                    and previous_stream_id
+                    and _broadcast_is_newer(str(previous_stream_id), str(current_stream_id))
+                    is True
+                ):
+                    # Helix is still listing the previous broadcast. Keep the
+                    # id we have and try again on the normal interval.
+                    logger.info(
+                        "   ℹ️ Not adopting %s stream %s; current is %s",
+                        s_login,
+                        current_stream_id,
+                        previous_stream_id,
+                    )
+                    self._schedule_twitch_check(s_id, s_login)
+                    return
                 if current_stream_id:
                     self._set_twitch_stream_id(s_id, current_stream_id)
 
