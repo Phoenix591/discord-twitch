@@ -843,12 +843,12 @@ class HybridBot(twitchio.Client):
         # must not announce them again while Helix still lists them.
         self._startup_offline_ids: set[tuple[str, str]] = set()
         self._record_startup_offlines = False
-        # Online events held across restore. A live offline during the
-        # subscribe gap is newer than these and must win.
+        # Online events held across restore. An offline for a later broadcast
+        # ends these. Ids that are not decimal still use arrival order.
         self._startup_deferred_online_ids: set[tuple[str, str]] = set()
         self._startup_deferred_online_order: list[tuple[str, str]] = []
-        # Deferred onlines a live offline already invalidated. Queued offlines
-        # do not go here: a later queued online is the newer event.
+        # Deferred onlines an offline already invalidated. A greater numeric
+        # id is a later broadcast, including one queued after the offline.
         self._startup_blocked_onlines: set[tuple[str, str]] = set()
         # Stream ids announced by a live event after the hold, before replay.
         # A greater numeric id is a later broadcast than the deferred queue.
@@ -1854,27 +1854,36 @@ class HybridBot(twitchio.Client):
     async def event_stream_offline(
         self, payload: twitchio.StreamOffline, *, from_replay: bool = False
     ) -> None:
+        # from_replay marks a startup-queue event. Queued and live offlines
+        # share the numeric order below. The flag used to skip that order.
         if await self._defer_startup("offline", payload):
             return
         s_id = str(payload.broadcaster.id)
         s_login = payload.broadcaster.name or TWITCH_STREAMERS.get(s_id, s_id)
         stream_id = str(getattr(payload, "id", "") or "")
         async with _twitch_lock(s_id):
-            current = twitch_active_stream_ids.get(s_id, "")
+            current = str(twitch_active_stream_ids.get(s_id, "") or "")
             # stream.offline carries the stream id (Twitch added it in 2026).
-            # A delayed offline for the previous broadcast must not retire the
-            # broadcast that replaced it.
-            if current and stream_id and current != stream_id:
-                # Memory can still hold the previous broadcast while a newer
-                # stream.online sits in the startup queue. A live offline for
-                # that queued id is not stale: the broadcast ended before
-                # replay. Dropping it here used to let replay post it.
-                if not from_replay:
-                    self._remember_deferred_offline(s_id, stream_id)
+            # A delayed offline for an older broadcast must not retire the one
+            # that replaced it. A greater id is a later broadcast: once that
+            # one ends, the id still in memory has ended too.
+            if (
+                current
+                and stream_id
+                and current != stream_id
+                and _broadcast_is_newer(stream_id, current) is not True
+            ):
+                # Memory can still hold one broadcast while another online
+                # sits in the startup queue. This offline ends that queued
+                # id when it is not a later broadcast than the offline.
+                self._remember_deferred_offline(s_id, stream_id)
                 logger.info(
                     f"   ℹ️ Ignoring offline for {s_login} stream {stream_id}; current is {current}"
                 )
                 return
+            ended_older = (
+                current if current and stream_id and current != stream_id else ""
+            )
             had_alert = (
                 s_id in twitch_active_messages or s_id in twitch_active_stream_ids
             )
@@ -1890,22 +1899,24 @@ class HybridBot(twitchio.Client):
                     had_alert or pending_online
                 ):
                     self._startup_offline_ids.add((s_id, stream_id))
-                    # A queued offline is not newer than an online later in
-                    # the same queue. A live offline during subscribe is.
-                    if not from_replay:
-                        # Also retire earlier held onlines. They ended when
-                        # this broadcast started, and this broadcast just ended.
-                        self._remember_deferred_offline(s_id, stream_id)
-                        self._startup_blocked_onlines.add((s_id, stream_id))
+                    # Helix may still list the broadcast this newer offline
+                    # replaced. The sweep must not post that id either.
+                    if ended_older:
+                        self._startup_offline_ids.add((s_id, ended_older))
+                    # A greater numeric id is a later broadcast, even when its
+                    # online is later in this queue. Non-decimal ids keep
+                    # arrival order, so a later held online stays eligible.
+                    self._remember_deferred_offline(s_id, stream_id)
+                    self._startup_blocked_onlines.add((s_id, stream_id))
                 await sync_state_to_dynamodb()
 
     def _remember_deferred_offline(self, s_id: str, stream_id: str) -> None:
-        """A live offline ends that held online and every held online before it.
+        """An offline ends that held online and every held online that is not newer.
 
         A greater numeric stream id is a later broadcast, even when it was
-        queued first. Ids that are not decimal fall back to arrival order: a
-        later held online stays eligible, and an earlier one already ended
-        when this broadcast started.
+        queued after this offline. Ids that are not decimal fall back to
+        arrival order: a later held online stays eligible, and an earlier one
+        already ended when this broadcast started.
         """
         if not stream_id or not self._record_startup_offlines:
             return
@@ -2075,7 +2086,21 @@ class HybridBot(twitchio.Client):
                             continue
                         if stream.id:
                             async with _twitch_lock(s_id):
-                                if self._set_twitch_stream_id(s_id, stream.id):
+                                # stream.online and the hourly check hold this
+                                # lock across Helix and Discord awaits. The id
+                                # read above can be older than the one they
+                                # store before this sweep gets the lock.
+                                held = str(
+                                    twitch_active_stream_ids.get(s_id, "") or ""
+                                )
+                                if _broadcast_is_newer(held, str(stream.id)) is True:
+                                    logger.info(
+                                        "   ℹ️ Not adopting %s stream %s; current is %s",
+                                        s_id,
+                                        stream.id,
+                                        held,
+                                    )
+                                elif self._set_twitch_stream_id(s_id, stream.id):
                                     await sync_state_to_dynamodb()
                         continue
                     if (s_id, str(stream.id)) in self._startup_offline_ids:
