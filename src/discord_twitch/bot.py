@@ -931,8 +931,7 @@ class HybridBot(twitchio.Client):
                         continue
                     await self.event_stream_online(payload, from_replay=True)
                 elif kind == "offline":
-                    # from_replay: this offline is not newer than an online
-                    # that is still waiting later in the queue.
+                    # Queued and live offlines share numeric stream order.
                     await self.event_stream_offline(payload, from_replay=True)
                 elif kind == "youtube":
                     video_id, channel_id = payload
@@ -1893,8 +1892,9 @@ class HybridBot(twitchio.Client):
                 # for a channel we were not tracking stays eligible for that
                 # sweep, unless it ends a stream.online that is still queued:
                 # that online is not in memory yet, and replaying it would
-                # announce a broadcast Twitch already ended.
-                pending_online = (s_id, stream_id) in self._startup_deferred_online_ids
+                # announce a broadcast Twitch already ended. The newer
+                # stream's own online may never have been queued.
+                pending_online = self._offline_ends_held_online(s_id, stream_id)
                 if stream_id and self._record_startup_offlines and (
                     had_alert or pending_online
                 ):
@@ -1910,6 +1910,19 @@ class HybridBot(twitchio.Client):
                     self._startup_blocked_onlines.add((s_id, stream_id))
                 await sync_state_to_dynamodb()
 
+    def _offline_ends_held_online(self, s_id: str, stream_id: str) -> bool:
+        """True when this offline ends a stream.online still waiting to replay."""
+        if not stream_id:
+            return False
+        for queued in self._startup_deferred_online_order:
+            if queued[0] != s_id:
+                continue
+            if queued[1] == stream_id:
+                return True
+            if _broadcast_is_newer(queued[1], stream_id) is False:
+                return True
+        return False
+
     def _remember_deferred_offline(self, s_id: str, stream_id: str) -> None:
         """An offline ends that held online and every held online that is not newer.
 
@@ -1921,24 +1934,32 @@ class HybridBot(twitchio.Client):
         if not stream_id or not self._record_startup_offlines:
             return
         key = (s_id, stream_id)
-        if key not in self._startup_deferred_online_ids:
-            return
+        # The online for this id may never have been held. A live offline
+        # during subscribe, or a queued offline whose online was missed,
+        # still ends every held broadcast that is not a later id.
+        if self._offline_ends_held_online(s_id, stream_id):
+            self._startup_offline_ids.add(key)
+            self._startup_blocked_onlines.add(key)
         try:
             last = self._startup_deferred_online_order.index(key)
         except ValueError:
             last = None
-        if last is None:
-            self._startup_offline_ids.add(key)
-            self._startup_blocked_onlines.add(key)
-            return
         for index, queued in enumerate(self._startup_deferred_online_order):
             if queued[0] != s_id:
                 continue
             newer = _broadcast_is_newer(queued[1], stream_id)
             if newer is True:
                 continue
-            if newer is None and index > last:
-                continue
+            if newer is None:
+                # Non-decimal ids keep arrival order. A live offline whose
+                # own online was never held must not drop a different held
+                # id: that pair cannot be ordered. A later queued online
+                # stays eligible when this offline's online was held.
+                if last is None:
+                    if queued != key:
+                        continue
+                elif index > last:
+                    continue
             self._startup_offline_ids.add(queued)
             self._startup_blocked_onlines.add(queued)
 
