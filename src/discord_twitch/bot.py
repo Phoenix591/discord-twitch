@@ -965,7 +965,7 @@ class HybridBot(twitchio.Client):
             # Offlines from here until the sweep must not be undone by Helix.
             # Remember which onlines are still queued so an offline that
             # arrives during subscribe can invalidate them. They are not in
-            # memory yet, so had_alert alone would miss that offline.
+            # memory yet, so an empty alert slot would miss that offline.
             self._startup_deferred_online_order = _deferred_online_order(queued)
             self._startup_deferred_online_ids = set(self._startup_deferred_online_order)
             self._record_startup_offlines = True
@@ -1876,6 +1876,10 @@ class HybridBot(twitchio.Client):
                 # sits in the startup queue. This offline ends that queued
                 # id when it is not a later broadcast than the offline.
                 self._remember_deferred_offline(s_id, stream_id)
+                # Helix can still list this older id after the newer alert
+                # is gone. Record it so the subscribe sweep does not post it.
+                if stream_id and self._record_startup_offlines:
+                    self._startup_offline_ids.add((s_id, stream_id))
                 logger.info(
                     f"   ℹ️ Ignoring offline for {s_login} stream {stream_id}; current is {current}"
                 )
@@ -1883,21 +1887,14 @@ class HybridBot(twitchio.Client):
             ended_older = (
                 current if current and stream_id and current != stream_id else ""
             )
-            had_alert = (
-                s_id in twitch_active_messages or s_id in twitch_active_stream_ids
-            )
             if await self.force_stream_offline(s_id, s_login):
-                # Remember a broadcast we actually retired. The startup sweep
-                # must not post it again while Helix still lists it. An offline
-                # for a channel we were not tracking stays eligible for that
-                # sweep, unless it ends a stream.online that is still queued:
-                # that online is not in memory yet, and replaying it would
-                # announce a broadcast Twitch already ended. The newer
-                # stream's own online may never have been queued.
-                pending_online = self._offline_ends_held_online(s_id, stream_id)
-                if stream_id and self._record_startup_offlines and (
-                    had_alert or pending_online
-                ):
+                # Remember every offline in this subscribe gap. Helix can
+                # still list that id, or an older one, for a few seconds.
+                # A channel with no alert in memory is the usual restart
+                # case: the stream went live while this process was down,
+                # then ended before the sweep. A newer Helix id is a later
+                # broadcast and stays eligible.
+                if stream_id and self._record_startup_offlines:
                     self._startup_offline_ids.add((s_id, stream_id))
                     # Helix may still list the broadcast this newer offline
                     # replaced. The sweep must not post that id either.
@@ -1909,6 +1906,25 @@ class HybridBot(twitchio.Client):
                     self._remember_deferred_offline(s_id, stream_id)
                     self._startup_blocked_onlines.add((s_id, stream_id))
                 await sync_state_to_dynamodb()
+
+    def _helix_ended_during_subscribe(self, s_id: str, stream_id: str) -> bool:
+        """True when Helix is listing a broadcast that already went offline.
+
+        The exact id is ended. A decimal id that is not newer than a recorded
+        offline is an earlier broadcast, so Helix lag must not revive it.
+        Ids that are not decimal only match exactly.
+        """
+        sid = str(stream_id or "")
+        if not sid:
+            return False
+        for recorded_sid, recorded_id in self._startup_offline_ids:
+            if recorded_sid != s_id:
+                continue
+            if recorded_id == sid:
+                return True
+            if _broadcast_is_newer(sid, recorded_id) is False:
+                return True
+        return False
 
     def _offline_ends_held_online(self, s_id: str, stream_id: str) -> bool:
         """True when this offline ends a stream.online still waiting to replay."""
@@ -2082,7 +2098,9 @@ class HybridBot(twitchio.Client):
                     if s_id not in TWITCH_STREAMERS:
                         continue
                     if s_id in twitch_active_messages:
-                        if stream.id and (s_id, str(stream.id)) in self._startup_offline_ids:
+                        if stream.id and self._helix_ended_during_subscribe(
+                            s_id, str(stream.id)
+                        ):
                             # Helix still lists a broadcast that ended during
                             # this subscribe. Do not point the live alert at it.
                             logger.info(
@@ -2124,7 +2142,7 @@ class HybridBot(twitchio.Client):
                                 elif self._set_twitch_stream_id(s_id, stream.id):
                                     await sync_state_to_dynamodb()
                         continue
-                    if (s_id, str(stream.id)) in self._startup_offline_ids:
+                    if self._helix_ended_during_subscribe(s_id, str(stream.id)):
                         logger.info(
                             "   ℹ️ Skipping %s stream %s; it went offline during subscribe",
                             s_id,
