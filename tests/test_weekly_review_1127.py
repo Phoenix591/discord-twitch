@@ -2,8 +2,8 @@
 
 Plain tests, no xfail. The three subscribe-gap tests fail on main until the
 fix is merged. The other two already pass and lock the boundaries that fix
-has to keep: a later queued online still wins, and an offline for a channel
-we were not tracking does not block the sweep.
+has to keep: a later queued online still wins, and an offline still lets
+the sweep announce a different live stream id.
 """
 
 import asyncio
@@ -291,10 +291,10 @@ def test_later_queued_online_still_announces(monkeypatch):
 
 
 def test_untracked_offline_without_a_deferred_online_still_sweeps(monkeypatch):
-    """An offline for a channel we were not tracking stays eligible for the sweep.
+    """An offline still lets the sweep announce a different live stream id.
 
-    Helix listing that channel is the first time this process has seen it.
-    Only an offline that ends a still-queued online is dropped.
+    Helix listing a later id is a new broadcast. The id that just went
+    offline is covered by the January 1 tests.
     """
 
     async def run():
@@ -305,19 +305,19 @@ def test_untracked_offline_without_a_deferred_online_still_sweeps(monkeypatch):
             return None
 
         async def subs():
-            await client.event_stream_offline(_offline("live-stream"))
+            await client.event_stream_offline(_offline("old-stream"))
 
         _startup(
             monkeypatch,
             client,
             ready,
             _restore_untracked(),
-            [_stream("live-stream")],
+            [_stream("new-stream")],
         )
         client.setup_twitch_subs = subs
         await client.event_ready()
         return posted
 
     posted = asyncio.run(run())
-    assert posted == ["live-stream"]
-    assert bot.twitch_active_stream_ids["7"] == "live-stream"
+    assert posted == ["new-stream"]
+    assert bot.twitch_active_stream_ids["7"] == "new-stream"
